@@ -3,6 +3,10 @@
 from pathlib import Path
 import subprocess
 import os
+import hashlib
+import http.server
+import json
+import threading
 import tempfile
 import unittest
 
@@ -54,38 +58,72 @@ if bootstrap_disk /dev/never-a-real-disk test; then exit 90; fi
             self.assertEqual(result.stdout,'')
 
 class DownloadTests(unittest.TestCase):
-    def run_oras(self, failures, command):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp=Path(tmp)
-            fake=tmp/'oras'
-            fake.write_text("""#!/bin/bash
-count=$(cat \"$COUNT_FILE\" 2>/dev/null || echo 0)
-count=$((count + 1))
-echo \"$count\" > \"$COUNT_FILE\"
-printf '%s' \"${GODEBUG:-}\" > \"$DEBUG_FILE\"
-[ \"$count\" -gt \"$FAILURES\" ] || exit 23
-""")
-            fake.chmod(0o755)
-            env=dict(os.environ, ARTEMEVOS_ORAS_BINARY=str(fake), ARTEMEVOS_DOWNLOAD_RETRY_DELAY='0', COUNT_FILE=str(tmp/'count'), DEBUG_FILE=str(tmp/'debug'), FAILURES=str(failures), GODEBUG='cgocheck=1')
-            wrapper=ROOT/'artemevos/airootfs/usr/lib/artemevos-installer/oras'
-            result=subprocess.run(['bash',str(wrapper),command,'example/image:stable'],env=env,capture_output=True,text=True)
-            return result,int((tmp/'count').read_text()),(tmp/'debug').read_text()
+    def run_download(self, *, disconnect=False, corrupt=False, filename='artemevos-test.img.tar.xz', command=None):
+        payload=b'artemevos-image-test' * 4096
+        requests=[]
+        tokens=[]
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version='HTTP/1.1'
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path.startswith('/token'):
+                    tokens.append(self.path)
+                    body=b'{"token":"public-test-token"}'
+                    self.send_response(200)
+                    self.send_header('Content-Length',str(len(body)))
+                    self.end_headers(); self.wfile.write(body); return
+                requests.append(self.headers.get('Range',''))
+                start=int(self.headers.get('Range','bytes=0-').split('=')[1].split('-')[0])
+                data=(b'!' * len(payload) if corrupt else payload)[start:]
+                self.send_response(206 if start else 200)
+                self.send_header('Content-Length',str(len(data)))
+                self.send_header('Accept-Ranges','bytes')
+                if start: self.send_header('Content-Range',f'bytes {start}-{len(payload)-1}/{len(payload)}')
+                self.end_headers()
+                if disconnect and len(requests)==1:
+                    self.wfile.write(data[:16384]); self.wfile.flush()
+                    self.close_connection=True
+                else: self.wfile.write(data)
+        server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        server.daemon_threads=True
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp=Path(tmp)
+                manifest=tmp/'manifest.json'
+                manifest.write_text(json.dumps({'layers':[{'digest':'sha256:'+hashlib.sha256(payload).hexdigest(),'size':len(payload),'annotations':{'org.opencontainers.image.title':filename}}]}))
+                fake=tmp/'oras'
+                fake.write_text('#!/bin/bash\nif [ "$1" = manifest ]; then cat "$ORAS_MANIFEST"; else exit 23; fi\n')
+                fake.chmod(0o755)
+                env=dict(os.environ, ARTEMEVOS_ORAS_BINARY=str(fake), ARTEMEVOS_REGISTRY_API=f'http://127.0.0.1:{server.server_port}', ARTEMEVOS_DOWNLOAD_RETRY_DELAY='0', ORAS_MANIFEST=str(manifest))
+                wrapper=ROOT/'artemevos/airootfs/usr/lib/artemevos-installer/oras'
+                args=command or ['pull','--output',str(tmp/'output'),'ghcr.io/test/image:stable']
+                result=subprocess.run(['bash',str(wrapper),*args],env=env,capture_output=True,text=True,timeout=20)
+                output=tmp/'output'/'artemevos-test.img.tar.xz'
+                data=output.read_bytes() if output.exists() else None
+                return result,requests,tokens,data,payload
+        finally:
+            server.shutdown();server.server_close();thread.join()
 
-    def test_pull_retries_then_succeeds(self):
-        result,count,debug=self.run_oras(2,'pull')
+    def test_interrupted_blob_resumes_with_a_fresh_token(self):
+        result,requests,tokens,data,payload=self.run_download(disconnect=True)
         self.assertEqual(result.returncode,0,result.stderr)
-        self.assertEqual(count,3)
-        self.assertEqual(debug,'cgocheck=1,http2client=0')
+        self.assertEqual(requests,['','bytes=16384-'])
+        self.assertEqual(len(tokens),2)
+        self.assertEqual(data,payload)
 
-    def test_pull_stops_after_three_failures(self):
-        result,count,_=self.run_oras(10,'pull')
-        self.assertEqual(result.returncode,23)
-        self.assertEqual(count,3)
+    def test_corrupted_blob_is_rejected(self):
+        result,_,_,_,_=self.run_download(corrupt=True)
+        self.assertNotEqual(result.returncode,0)
 
-    def test_manifest_errors_are_not_retried(self):
-        result,count,debug=self.run_oras(10,'manifest')
-        self.assertEqual(result.returncode,23)
-        self.assertEqual(count,1)
-        self.assertEqual(debug,'cgocheck=1')
+    def test_non_pull_commands_are_forwarded(self):
+        result,requests,_,_,_=self.run_download(command=['manifest','fetch','--help'])
+        self.assertEqual(result.returncode,0)
+        self.assertEqual(requests,[])
+
+    def test_filename_traversal_is_rejected_before_download(self):
+        result,requests,_,_,_=self.run_download(filename='../outside.img.tar.xz')
+        self.assertNotEqual(result.returncode,0)
+        self.assertEqual(requests,[])
 
 if __name__=='__main__': unittest.main()
