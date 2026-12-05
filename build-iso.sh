@@ -66,6 +66,7 @@ cat >> "$profile/profiledef.sh" <<'CONF'
 bootmodes=('uefi.systemd-boot')
 file_permissions+=(
     ["/root/install.sh"]="0:0:755"
+    ["/usr/lib/artemevos-installer/oras"]="0:0:755"
 )
 CONF
 bash -n "$profile/profiledef.sh"

@@ -27,7 +27,7 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck -S error build-iso.sh build-iso-docker.sh artemevos/airootfs/root/install.sh tests/*.sh
+          shellcheck -S error build-iso.sh build-iso-docker.sh artemevos/airootfs/root/install.sh artemevos/airootfs/usr/lib/artemevos-installer/oras tests/*.sh
           bash -n installer.conf
           python3 tests/test_installer.py
 

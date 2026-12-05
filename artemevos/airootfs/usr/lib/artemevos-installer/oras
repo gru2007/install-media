@@ -1,0 +1,17 @@
+#!/bin/bash
+# Only the live installer uses this PATH wrapper. Keep frzr's checksum validation
+# and deployment logic; retry the registry transfer before btrfs receive starts.
+set -u
+binary=${ARTEMEVOS_ORAS_BINARY:-/usr/bin/oras}
+if [ "${1:-}" != pull ]; then
+    exec "$binary" "$@"
+fi
+# Some proxies/CDNs reset long HTTP/2 streams while fetching multi-GB layers.
+export GODEBUG="${GODEBUG:+$GODEBUG,}http2client=0"
+for attempt in 1 2 3; do
+    "$binary" "$@" && exit 0
+    status=$?
+    [ "$attempt" -eq 3 ] && exit "$status"
+    printf 'Повтор загрузки образа (%s/3)…\n' "$((attempt + 1))" >&2
+    sleep "${ARTEMEVOS_DOWNLOAD_RETRY_DELAY:-5}"
+done

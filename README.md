@@ -24,6 +24,9 @@
 Генерируются также английская локаль и русско-английская консольная раскладка `ru` (переключение Ctrl+Shift).
 Настройки сети из live-среды переносятся в установленную ОС.
 
+Загрузка большого образа выполняется по HTTP/1.1 и повторяется до трёх раз при сбое
+перед развёртыванием файловой системы. Проверку digest выполняет ORAS, затем frzr проверяет SHA-256.
+
 Обычный ISO скачивает актуальный образ `ghcr.io/gru2007/artemevos:stable` во время
 установки. Офлайн-ISO содержит образ системы; дальнейшие обновления по-прежнему идут из GHCR.
 
@@ -53,7 +56,7 @@ GitHub Actions проверяет изменения и собирает ISO, а
 
 ```bash
 python3 tests/test_installer.py
-shellcheck -S error build-iso.sh build-iso-docker.sh artemevos/airootfs/root/install.sh tests/*.sh
+shellcheck -S error build-iso.sh build-iso-docker.sh artemevos/airootfs/root/install.sh artemevos/airootfs/usr/lib/artemevos-installer/oras tests/*.sh
 ```
 
 Установка в отдельную QEMU VM на Linux (KVM, OVMF, bsdtar):

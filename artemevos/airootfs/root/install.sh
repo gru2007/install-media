@@ -8,6 +8,8 @@
 
 set -o pipefail
 
+export PATH="/usr/lib/artemevos-installer:$PATH"
+
 source "${ARTEMEVOS_INSTALLER_CONFIG:-/etc/artemevos-installer.conf}"   # IMAGE_REPO, DEFAULT_CHANNEL, USERNAME, OS_NAME
 MOUNT_PATH=/tmp/frzr_root
 MIN_DISK_SIZE_GB=60
