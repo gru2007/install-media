@@ -75,12 +75,16 @@ for f in "$profile"/efiboot/loader/entries/*.conf; do
 done
 sed -i 's/^timeout.*/timeout 3/' "$profile/efiboot/loader/loader.conf"
 
+# Read the profile with the same associative-array type mkarchiso provides.
+# archiso uses the native architecture; this builder and its tools are x86_64.
+iso_file=$(
+    declare -A file_permissions
+    # shellcheck disable=SC1090
+    source "$profile/profiledef.sh"
+    printf '%s-%s-%s.iso' "$iso_name" "$iso_version" "$(uname -m)"
+)
 mkdir -p "$OUTPUT_DIR"
 mkarchiso -v -w "$work/work" -o "$OUTPUT_DIR" "$profile"
-# mkarchiso's output name uses iso_name, iso_version and arch from profiledef.sh.
-# shellcheck disable=SC1090
-source "$profile/profiledef.sh"
-iso_file="${iso_name}-${iso_version}-${arch}.iso"
 test -f "$OUTPUT_DIR/$iso_file"
 ( cd "$OUTPUT_DIR" && sha256sum "$iso_file" > "$iso_file.sha256" )
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
