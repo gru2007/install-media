@@ -1,87 +1,89 @@
 #!/bin/bash
+# Build the standalone artemevOS installer. Optional argument: an offline frzr image.
+set -euo pipefail
+[ "$EUID" -eq 0 ] || { echo "must run as root" >&2; exit 1; }
+cd "$(dirname "$(realpath "$0")")"
+# shellcheck source=installer.conf
+source ./installer.conf
+OUTPUT_DIR=${OUTPUT_DIR:-$PWD/output}
+BUNDLE=${1:-}
+if [ -n "$BUNDLE" ]; then
+    [ -f "$BUNDLE" ] && [[ "$BUNDLE" == *.img.tar.xz ]] || {
+        echo "Expected an existing .img.tar.xz frzr image: $BUNDLE" >&2; exit 1;
+    }
+    BUNDLE=$(realpath "$BUNDLE")
+fi
+work=$(mktemp -d /tmp/artemevos-iso.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+profile=$work/profile
 
-if [ $EUID -ne 0 ]; then
-	echo "$(basename $0) must be run as root"
-	exit 1
+# Build just the two installer tools; no checkout or build of the OS is needed.
+chown -R build:build pkgs
+for dir in pkgs/*/; do
+    su build -c "cd '/workdir/${dir}' && PKGDEST=/workdir/pkgs makepkg --noconfirm --nodeps --cleanbuild --force"
+done
+repo=$work/repo
+mkdir -p "$repo"
+cp pkgs/*.pkg.tar.zst "$repo/"
+repo-add "$repo/artemevos.db.tar.gz" "$repo"/*.pkg.tar.zst
+
+cp -a /usr/share/archiso/configs/releng "$profile"
+cp -a artemevos/airootfs/. "$profile/airootfs/"
+grep -v '^#' artemevos/packages.x86_64 >> "$profile/packages.x86_64"
+rm -f "$profile/airootfs/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
+# releng also enables iwd directly; NetworkManager owns its lifecycle here.
+rm -f "$profile/airootfs/etc/systemd/system/multi-user.target.wants/iwd.service"
+cat >> "$profile/pacman.conf" <<CONF
+
+[artemevos]
+SigLevel = Optional TrustAll
+Server = file://$repo
+CONF
+
+mkdir -p "$profile/airootfs/etc"
+{
+    printf 'OS_NAME=%q\n' "$OS_NAME"
+    printf 'IMAGE_REPO=%q\n' "$IMAGE_REPO"
+    printf 'DEFAULT_CHANNEL=%q\n' "$DEFAULT_CHANNEL"
+    printf 'USERNAME=%q\n' "$USERNAME"
+} > "$profile/airootfs/etc/artemevos-installer.conf"
+
+if [ -f tests/authorized_keys ]; then
+    install -Dm600 tests/authorized_keys "$profile/airootfs/root/authorized_keys"
+fi
+if [ -n "$BUNDLE" ]; then
+    mkdir -p "$profile/airootfs/opt/artemevos/image"
+    cp "$BUNDLE" "$profile/airootfs/opt/artemevos/image/"
 fi
 
-# get the directory of this script
-work_dir="$(realpath $0|rev|cut -d '/' -f2-|rev)"
+sed -i \
+    -e "s/^iso_name=.*/iso_name=\"${SYSTEM_NAME}\"/" \
+    -e 's/^iso_label=.*/iso_label="ARTEMEVOS"/' \
+    -e "s/^iso_publisher=.*/iso_publisher=\"${OS_NAME}\"/" \
+    -e "s/^iso_application=.*/iso_application=\"${OS_NAME} Installer\"/" \
+    "$profile/profiledef.sh"
+cat >> "$profile/profiledef.sh" <<'CONF'
+bootmodes=('uefi.systemd-boot')
+file_permissions+=(
+    ["/root/install.sh"]="0:0:755"
+)
+CONF
+bash -n "$profile/profiledef.sh"
+for f in "$profile"/efiboot/loader/entries/*.conf; do
+    sed -i -e 's/^title.*Arch Linux.*/title   artemevOS Installer/' \
+        -e '/^options/ s/$/ copytoram=n/' "$f"
+done
+sed -i 's/^timeout.*/timeout 3/' "$profile/efiboot/loader/loader.conf"
 
-# configuration variables for the iso
-output_dir="${work_dir}/output"
-script_dir="${work_dir}/chimeraos"
-temp_dir="${work_dir}/temp"
-
-# create output directory if it doesn't exist yet
-rm -rf "${output_dir}"
-mkdir -p "${output_dir}"
-
-rm -rf "${temp_dir}"
-mkdir -p "${temp_dir}"
-
-# add AUR packages to the build
-AUR_PACKAGES="\
-    rtl88x2bu-dkms-git \
-    rtw89-dkms-git \
-    r8152-dkms \
-    rtl8812au-dkms-git \
-    rtl8814au-dkms-git \
-    rtl8821au-dkms-git \
-    rz608-fix-git \
-    inputplumber-bin \
-"
-
-ADDITIONAL_PACKAGES="\
-    https://github.com/ChimeraOS/linux-chimeraos/releases/download/v6.10.3-chos1-1/linux-chimeraos-6.10.3.chos1-1-x86_64.pkg.tar.zst \
-    https://github.com/ChimeraOS/linux-chimeraos/releases/download/v6.10.3-chos1-1/linux-chimeraos-headers-6.10.3.chos1-1-x86_64.pkg.tar.zst \
-"
-
-# create repo directory if it doesn't exist yet
-LOCAL_REPO="${script_dir}/extra_pkg"
-mkdir -p ${LOCAL_REPO}
-
-PIKAUR_CMD="PKGDEST=/tmp/temp_repo pikaur --noconfirm -Sw ${AUR_PACKAGES}"
-PIKAUR_RUN=(bash -c "${PIKAUR_CMD}")
-if [ -n "${BUILD_USER}" ]; then
-	PIKAUR_RUN=(su "${BUILD_USER}" -c "${PIKAUR_CMD}")
+mkdir -p "$OUTPUT_DIR"
+mkarchiso -v -w "$work/work" -o "$OUTPUT_DIR" "$profile"
+# mkarchiso's output name uses iso_name, iso_version and arch from profiledef.sh.
+# shellcheck disable=SC1090
+source "$profile/profiledef.sh"
+iso_file="${iso_name}-${iso_version}-${arch}.iso"
+test -f "$OUTPUT_DIR/$iso_file"
+( cd "$OUTPUT_DIR" && sha256sum "$iso_file" > "$iso_file.sha256" )
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'iso_file=%s\n' "$iso_file" >> "$GITHUB_OUTPUT"
 fi
-
-# build packages to the repo
-pushd /home/${BUILD_USER}
-"${PIKAUR_RUN[@]}"
-popd
-
-# copy all built packages to the repo
-cp /tmp/temp_repo/* ${LOCAL_REPO}
-
-# download additional packages to the repo
-curl -L --remote-name-all --output-dir ${LOCAL_REPO} ${ADDITIONAL_PACKAGES}
-
-# Add the repo to the build
-repo-add ${LOCAL_REPO}/chimeraos.db.tar.gz ${LOCAL_REPO}/*.pkg.*
-sed "s|LOCAL_REPO|$LOCAL_REPO|g" $script_dir/pacman.conf.template > $script_dir/pacman.conf
-
-# make the container build the iso
-mkarchiso -v -w "${temp_dir}" -o "${output_dir}" "${script_dir}"
-
-# allow git command to work
-git config --global --add safe.directory "${work_dir}"
-
-ISO_FILE_PATH=`ls ${output_dir}/*.iso`
-ISO_FILE_NAME=`basename "${ISO_FILE_PATH}"`
-VERSION=`echo "${ISO_FILE_NAME}" | cut -c11-20 | sed 's/\./-/g'`
-ID=`git rev-parse --short HEAD`
-
-pushd ${output_dir}
-sha256sum ${ISO_FILE_NAME} > sha256sum.txt
-cat sha256sum.txt
-popd
-
-if [ -f "${GITHUB_OUTPUT}" ]; then
-	echo "iso_file_name=${ISO_FILE_NAME}" >> "${GITHUB_OUTPUT}"
-	echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-	echo "id=${ID}" >> "${GITHUB_OUTPUT}"
-else
-	echo "No github output file set"
-fi
+echo "Built $OUTPUT_DIR/$iso_file"

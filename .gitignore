@@ -1,5 +1,12 @@
-temp/
 output/
-chimeraos/extra_pkg/
-chimeraos/work/
-chimeraos/pacman.conf
+work/
+pkgs/**/*.pkg.tar.*
+pkgs/**/src/
+pkgs/**/pkg/
+pkgs/**/*.tar.gz
+*.iso
+*.img
+*.img.tar.xz
+tests/authorized_keys
+tests/test-key*
+tests/out/

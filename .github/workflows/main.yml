@@ -1,35 +1,95 @@
-name: Installer ISO build
+name: Build artemevOS installer
+
 on:
   push:
-    branches:
-    - 'master'
+    branches: [master]
+    paths-ignore: ['README*.md']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bundle_image:
+        description: Bundle the OS image for offline installation
+        type: boolean
+        default: false
+      system_ref:
+        description: OS image tag or digest in ghcr.io/gru2007/artemevos
+        type: string
+        default: stable
+
+permissions:
+  contents: read
+
 jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck -S error build-iso.sh build-iso-docker.sh artemevos/airootfs/root/install.sh tests/*.sh
+          bash -n installer.conf
+          python3 tests/test_installer.py
+
   build:
-    name: Installer ISO build
+    needs: checks
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    outputs:
-      iso_file_name: ${{ steps.build_iso.outputs.iso_file_name }}
-      version: ${{ steps.build_iso.outputs.version }}
-      id: ${{ steps.build_iso.outputs.id }}
     steps:
-      - uses: actions/checkout@v3
-      - name: Change directory
-        run: cd $GITHUB_WORKSPACE
+      - uses: actions/checkout@v4
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /usr/local/lib/android /opt/ghc
+          sudo mkdir -p /mnt/output
+          sudo chmod 777 /mnt/output
+      - uses: oras-project/setup-oras@v1
+        if: inputs.bundle_image
+      - name: Pull optional offline image
+        if: inputs.bundle_image
+        env:
+          SYSTEM_REF: ${{ inputs.system_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/image
+          if [[ "$SYSTEM_REF" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            ref="ghcr.io/gru2007/artemevos@$SYSTEM_REF"
+          elif [[ "$SYSTEM_REF" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            ref="ghcr.io/gru2007/artemevos:$SYSTEM_REF"
+          else
+            echo 'Invalid system image reference' >&2
+            exit 1
+          fi
+          oras pull --output work/image "$ref"
       - name: Build ISO
-        id: build_iso
-        run: ./build-iso-docker.sh
-      - name: Create release
-        id: create_release
-        uses: softprops/action-gh-release@v1
+        env:
+          OUTPUT_DIR: /mnt/output
+        run: |
+          set -euo pipefail
+          bundle=()
+          if [ -d work/image ]; then
+            shopt -s nullglob
+            images=(work/image/*.img.tar.xz)
+            test "${#images[@]}" = 1
+            bundle=("${images[0]}")
+          fi
+          ./build-iso-docker.sh "${bundle[@]}"
+      - name: Save ISO
+        uses: actions/upload-artifact@v4
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: ${{ steps.build_iso.outputs.version }}_${{ steps.build_iso.outputs.id }}
-          name: ${{ steps.build_iso.outputs.version }} (${{ steps.build_iso.outputs.id }})
-          draft: false
-          prerelease: true
-          fail_on_unmatched_files: true
-          files: |
-            output/${{ steps.build_iso.outputs.iso_file_name }}
-            output/sha256sum.txt
+          name: artemevos-installer
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            /mnt/output/*.iso
+            /mnt/output/*.iso.sha256
+      - name: Release installer
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(date -u +%Y.%m.%d)_${GITHUB_SHA:0:7}_${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" /mnt/output/*.iso /mnt/output/*.iso.sha256 \
+            --target "$GITHUB_SHA" --title "artemevOS Installer $tag" \
+            --notes 'Установщик artemevOS: UEFI, русский интерфейс, переключение раскладки Ctrl+Shift. Система: https://github.com/gru2007/artemevos'

@@ -1,51 +1,80 @@
-# install-media
-Build the ChimeraOS installation media.
+# artemevOS install media
 
-## How to build
-There are two methods of building the installation media for ChimeraOS. From an Arch based system or from a Docker container.
+**[Скачать ISO](https://github.com/gru2007/install-media/releases/latest)** ·
+[Основной репозиторий artemevOS](https://github.com/gru2007/artemevos) ·
+[Инструкция по установке](https://github.com/gru2007/artemevos/blob/main/docs/install.md)
 
-### Arch based systems
-On Arch the following packages will need to be installed:
-- archiso
-- grep
-- file
-- coreutils
-- pikaur
+Самостоятельный установщик **artemevOS** на archiso. Репозиторий продолжает историю
+форка [ChimeraOS/install-media](https://github.com/ChimeraOS/install-media);
+нынешний профиль устанавливает artemevOS через **frzr**, а не ChimeraOS.
+Лицензия исходного установщика сохранена в [LICENSE](LICENSE).
 
-To start building, use the following command:
+## Установка
+
+1. Скачайте ISO и соответствующий `.sha256` из Releases, проверьте `sha256sum -c файл.iso.sha256`.
+2. Запишите ISO на флешку через Fedora Media Writer, Ventoy или `dd`.
+3. Загрузитесь в режиме **UEFI** с выключенным Secure Boot.
+4. Выберите сеть, целевой диск, пароль пользователя и, при желании, GitHub-логин для импорта SSH-ключей.
+
+**Выбранный диск стирается полностью.** Нужны диск от 60 ГиБ и процессор x86-64-v3
+для установленной ОС. Пользователь по умолчанию — `ruslan`; пароль выбирается в мастере.
+Для пропуска мастера добавьте `artemevos.noinstall` к параметрам загрузки.
+
+Интерфейс и live-среда используют `ru_RU.UTF-8`, консоль — шрифт `cyr-sun16`.
+Генерируются также английская локаль и русско-английская консольная раскладка `ru` (переключение Ctrl+Shift).
+Настройки сети из live-среды переносятся в установленную ОС.
+
+Обычный ISO скачивает актуальный образ `ghcr.io/gru2007/artemevos:stable` во время
+установки. Офлайн-ISO содержит образ системы; дальнейшие обновления по-прежнему идут из GHCR.
+
+## Сборка
+
+На Linux нужны Docker/Podman и достаточно места для archiso. Сборка ОС и её checkout не требуются:
 
 ```bash
-./build-iso.sh
+git clone https://github.com/gru2007/install-media.git
+cd install-media
+./build-iso-docker.sh                            # сетевой ISO → output/
+./build-iso-docker.sh /path/artemevos-2_SHA.img.tar.xz  # офлайн-ISO
+ENGINE=podman ./build-iso-docker.sh
 ```
 
-### Docker
-Before being able to build with Docker, the following packages will need to be installed:
-- docker.io
-- coreutils
+Сохраняйте исходное имя `.img.tar.xz`: frzr использует его для имени deployment.
+Источник, канал и пользователь описаны в [installer.conf](installer.conf).
+`IMAGE_REPO`, `DEFAULT_CHANNEL` и `OUTPUT_DIR` можно переопределить переменными окружения.
+Инструменты frzr и ORAS собираются из закреплённых выпусков с проверкой SHA-256 в `pkgs/`.
 
-To start building, use the following command:
+GitHub Actions проверяет изменения и собирает ISO, а при push в `master` или ручном запуске
+создаёт Release. Для офлайн-ISO запустите **Actions → Build artemevOS installer → Run workflow**:
+включите `bundle_image` и укажите тег ОС (`stable`, `testing`, конкретную версию) или digest
+`sha256:…`. Образ ОС должен быть общедоступен в GHCR.
+
+## Проверки
 
 ```bash
-./build-iso-docker.sh
+python3 tests/test_installer.py
+shellcheck -S error build-iso.sh build-iso-docker.sh artemevos/airootfs/root/install.sh tests/*.sh
 ```
 
-## Files and directories
-Here a short explaination of what which files and directories do.
+Установка в отдельную QEMU VM на Linux (KVM, OVMF, bsdtar):
 
-### chimeraos
-Contains the modified archiso profile for ChimeraOS.
+```bash
+PHASE=install tests/qemu-install-test.sh output/artemevos-*.iso /tmp/artemevos-test
+PHASE=boot tests/qemu-install-test.sh output/artemevos-*.iso /tmp/artemevos-test
+# Из другого терминала:
+tests/qemu-screenshot.sh /tmp/artemevos-test
+```
 
-### chimeraos/pacman.conf
-The pacman configuration during the creation of the installation media. Repositories can be added here.
+До сборки положите тестовые публичные ключи в `tests/authorized_keys`, чтобы получить SSH-доступ
+к установленной VM. Этот файл не коммитится. Опция `EAC=1` добавляет к VM TPM и Secure Boot OVMF
+(нужен swtpm). Автоматическая установка предназначена только для тестового виртуального диска:
+`artemevos.auto=/dev/vda`.
 
-### chimeraos/packages.x86_64
-A list of packages which are installed on the installation media during creation.
+## Структура
 
-### chimeraos/airootfs
-Files which are added to the filesystem of the installation media's root file system.
-
-### chimeraos/airootfs/root/customize_airootfs.sh
-This script runs in the live enviroment before it is put on the installation media. Allowing configuration changes.
-
-### docker/Dockerfile
-This file is the base for the docker container which is used
+- `artemevos/` — live-профиль, русский мастер установки и локаль.
+- `installer.conf` — источник образа и параметры установленной системы.
+- `pkgs/` — frzr и ORAS для live-среды.
+- `build-iso.sh`, `build-iso-docker.sh` — сборка archiso.
+- `tests/` — проверки и установка в QEMU.
+- `.github/workflows/main.yml` — независимые сборки и Releases установщика.

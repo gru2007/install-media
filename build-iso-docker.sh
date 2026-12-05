@@ -1,16 +1,23 @@
 #!/bin/bash
-
-# get the directory of this script
-work_dir="$(realpath $0|rev|cut -d '/' -f2-|rev)"
-
-# configuration variables for the iso
-dockerfile="${work_dir}/docker/Dockerfile"
-
-# fetch latest base docker image
-docker pull archlinux:base-devel
-
-# build the docker container
-docker build --no-cache -f "${dockerfile}" -t chimera-install-builder ${work_dir}
-
-# make the container build the iso
-exec docker run --privileged --rm -v ${work_dir}:/root/chimeraos -v $GITHUB_OUTPUT:$GITHUB_OUTPUT -e "GITHUB_OUTPUT=$GITHUB_OUTPUT" -h chimera-install-builder chimera-install-builder ./build-iso.sh
+# ./build-iso-docker.sh [system.img.tar.xz]
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+ENGINE=${ENGINE:-docker}
+TAG=${INSTALLER_BUILDER:-artemevos-installer-builder}
+OUT=${OUTPUT_DIR:-$PWD/output}
+mkdir -p "$OUT"
+OUT=$(realpath "$OUT")
+bundle=()
+args=()
+if [ -n "${1:-}" ]; then
+    image=$(realpath "$1")
+    [ -f "$image" ] || { echo "Image not found: $image" >&2; exit 1; }
+    bundle=(-v "$image:/bundle/$(basename "$image"):ro")
+    args=("/bundle/$(basename "$image")")
+fi
+"$ENGINE" build -t "$TAG" .
+"$ENGINE" run --rm --privileged \
+    -v "$PWD:/workdir" -v "$OUT:/output" "${bundle[@]}" \
+    -e OUTPUT_DIR=/output -e IMAGE_REPO="${IMAGE_REPO:-gru2007/artemevos}" \
+    -e DEFAULT_CHANNEL="${DEFAULT_CHANNEL:-stable}" \
+    "$TAG" /workdir/build-iso.sh "${args[@]}"
