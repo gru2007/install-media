@@ -1,0 +1,64 @@
+#!/bin/bash
+# frzr calls `oras pull --output DIR REF`. Resume large public GHCR image blobs
+# across dropped connections; frzr still checks the digest before btrfs receive.
+set -euo pipefail
+binary=${ARTEMEVOS_ORAS_BINARY:-/usr/bin/oras}
+if [ "$#" -ne 4 ] || [ "$1" != pull ] || [ "$2" != --output ] || [[ "$4" != ghcr.io/* ]]; then
+    exec "$binary" "$@"
+fi
+output=$3
+ref=$4
+repository=${ref#ghcr.io/}
+repository=${repository%@*}
+repository=${repository%:*}
+[[ "$repository" =~ ^[a-z0-9._/-]+$ ]] || exit 1
+api=${ARTEMEVOS_REGISTRY_API:-https://ghcr.io}
+manifest=$("$binary" manifest fetch "$ref")
+filename=$(jq -er '.layers[0].annotations."org.opencontainers.image.title"' <<< "$manifest")
+digest=$(jq -er '.layers[0].digest' <<< "$manifest")
+size=$(jq -er '.layers[0].size' <<< "$manifest")
+[[ "$filename" != */* && "$filename" != .* && "$filename" == *.img.tar.xz ]] || {
+    echo 'Invalid frzr image filename' >&2; exit 1;
+}
+[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$size" =~ ^[0-9]+$ && "$size" -gt 0 ]] || exit 1
+mkdir -p "$output"
+file=$output/$filename
+if [ -f "$file" ] && [ "$(stat -c %s "$file")" -gt "$size" ]; then
+    echo 'Existing download exceeds the expected image size' >&2; exit 1
+fi
+
+progress() {
+    local previous=-1 bytes percent
+    while true; do
+        bytes=$(stat -c %s "$file" 2>/dev/null || echo 0)
+        percent=$((bytes * 10000 / size))
+        if [ "$percent" != "$previous" ]; then
+            printf 'Downloading %s %d.%02d%%\n' "$filename" "$((percent / 100))" "$((percent % 100))" >&2
+            previous=$percent
+        fi
+        sleep 1
+    done
+}
+progress &
+progress_pid=$!
+trap 'kill "$progress_pid" 2>/dev/null || true; wait "$progress_pid" 2>/dev/null || true' EXIT
+
+for attempt in 1 2 3 4 5; do
+    current=$(stat -c %s "$file" 2>/dev/null || echo 0)
+    [ "$current" -eq "$size" ] && break
+    # Refresh the short-lived anonymous token for each resumed request.
+    token=$(curl --http1.1 -fsS --connect-timeout 15 --get \
+        --data-urlencode "scope=repository:$repository:pull" \
+        --data-urlencode 'service=ghcr.io' "$api/token" | jq -er '.token // .access_token') || token=''
+    if [ -n "$token" ] && curl --http1.1 --fail --location --silent --show-error \
+        --connect-timeout 15 --speed-limit 1024 --speed-time 60 --continue-at - \
+        --header "Authorization: Bearer $token" \
+        "$api/v2/$repository/blobs/$digest" --output "$file"; then
+        break
+    fi
+    [ "$attempt" -eq 5 ] && { echo 'Image download failed after 5 attempts' >&2; exit 1; }
+    printf 'Докачка образа с сохранённой позиции (%s/5)…\n' "$((attempt + 1))" >&2
+    sleep "${ARTEMEVOS_DOWNLOAD_RETRY_DELAY:-5}"
+done
+printf '%s  %s\n' "${digest#sha256:}" "$file" | sha256sum --check --status
+printf 'Downloading %s 100.00%%\n' "$filename" >&2

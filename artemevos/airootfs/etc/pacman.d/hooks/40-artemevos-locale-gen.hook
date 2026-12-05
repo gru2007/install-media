@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = glibc
+
+[Action]
+Description = Generating Russian and English UTF-8 locales...
+When = PostTransaction
+Depends = glibc
+Depends = sed
+Exec = /bin/sh -c "sed -i -e 's/^#\(ru_RU.UTF-8 UTF-8\)/\1/' -e 's/^#\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen && locale-gen"
